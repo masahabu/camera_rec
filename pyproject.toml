@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "camera-rec"
+version = "0.1.0"
+description = "USB camera live preview and recorder (Windows target)"
+requires-python = ">=3.10"
+authors = [{ name = "Your Name" }]
+readme = "README.md"
+dependencies = [
+  "opencv-python>=4.10",
+  "PyQt6>=6.6",
+  "numpy>=1.26",
+]
+
+[project.scripts]
+camera-rec = "camera_rec.app:main"
+
+
