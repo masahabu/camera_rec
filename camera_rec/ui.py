@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 import cv2
@@ -14,6 +13,22 @@ class ImageAdjustments:
     contrast_alpha: float = 1.0
     brightness_beta: int = 0
     gamma: float = 1.0
+
+
+def apply_adjustments(frame_bgr: np.ndarray, adj: ImageAdjustments, gamma_lut: Optional[np.ndarray]) -> np.ndarray:
+    """Apply brightness, contrast, and gamma adjustments to a frame."""
+    adjusted = cv2.convertScaleAbs(frame_bgr, alpha=adj.contrast_alpha, beta=adj.brightness_beta)
+    if gamma_lut is not None:
+        adjusted = cv2.LUT(adjusted, gamma_lut)
+    return adjusted
+
+
+def build_gamma_lut(gamma: float) -> np.ndarray:
+    """Build a gamma correction lookup table."""
+    gamma = max(0.01, float(gamma))
+    inv = 1.0 / gamma
+    lut = np.array([((i / 255.0) ** inv) * 255.0 for i in range(256)], dtype=np.float32)
+    return np.clip(lut, 0, 255).astype(np.uint8)
 
 
 class PreviewWidget(QtWidgets.QWidget):
@@ -84,14 +99,14 @@ class HoverToolbar(QtWidgets.QWidget):
             """
         )
 
-        self.device_btn = QtWidgets.QToolButton(self); self.device_btn.setText("🎥 デバイス")
+        self.device_btn = QtWidgets.QToolButton(self); self.device_btn.setText("🎥 Device")
         self.device_btn.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.adjust_btn = QtWidgets.QToolButton(self); self.adjust_btn.setText("🛠 調整...")
+        self.adjust_btn = QtWidgets.QToolButton(self); self.adjust_btn.setText("🛠 Adjust")
         self.adjust_btn.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.save_btn = QtWidgets.QToolButton(self); self.save_btn.setText("📷 静止画保存")
+        self.save_btn = QtWidgets.QToolButton(self); self.save_btn.setText("📷 Snapshot")
         self.save_btn.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.record_btn = QtWidgets.QToolButton(self); self.record_btn.setObjectName("record")
-        self.record_btn.setText("⏺ 録画開始")
+        self.record_btn.setText("⏺ Record")
         self.record_btn.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextOnly)
 
         layout = QtWidgets.QHBoxLayout(self)
@@ -113,18 +128,35 @@ class HoverToolbar(QtWidgets.QWidget):
         self._anim.setEasingCurve(QtCore.QEasingCurve.Type.InOutSine)
 
     def set_recording(self, is_rec: bool) -> None:
-        self.record_btn.setText("⏹ 録画停止" if is_rec else "⏺ 録画開始")
+        self.record_btn.setText("⏹ Stop" if is_rec else "⏺ Record")
 
     def show_with_fade(self) -> None:
-        if self.isVisible() and abs(self._opacity_eff.opacity() - 1.0) < 0.05:
-            return
-        self._anim.stop(); self._anim.setDirection(QtCore.QAbstractAnimation.Direction.Forward)
-        self._anim.start(); self.show()
+        # Avoid restarting forward animation or flickering during mouse move
+        if self.isVisible():
+            if self._anim.state() == QtCore.QAbstractAnimation.State.Running and \
+               self._anim.direction() == QtCore.QAbstractAnimation.Direction.Forward:
+                return
+            if abs(self._opacity_eff.opacity() - 1.0) < 0.05:
+                return
+        self._anim.stop()
+        # Start from current opacity to avoid jump
+        start = float(self._opacity_eff.opacity())
+        self._anim.setStartValue(start)
+        self._anim.setDirection(QtCore.QAbstractAnimation.Direction.Forward)
+        self.show()
+        self._anim.start()
 
     def hide_with_fade(self) -> None:
         if not self.isVisible():
             return
-        self._anim.stop(); self._anim.setDirection(QtCore.QAbstractAnimation.Direction.Backward)
+        if self._anim.state() == QtCore.QAbstractAnimation.State.Running and \
+           self._anim.direction() == QtCore.QAbstractAnimation.Direction.Backward:
+            return
+        self._anim.stop()
+        # Start from current opacity to avoid jump
+        start = float(self._opacity_eff.opacity())
+        self._anim.setStartValue(start)
+        self._anim.setDirection(QtCore.QAbstractAnimation.Direction.Backward)
         self.show()
         try: self._anim.finished.disconnect(self.hide)
         except Exception: pass
@@ -141,11 +173,11 @@ class AdjustPanel(QtWidgets.QWidget):
         self._beta_slider = self._make_slider(-100, 100, 0)
         self._gamma_slider = self._make_slider(50, 220, 100)
 
-        self._alpha_label = QtWidgets.QLabel("コントラスト α: 1.00")
-        self._beta_label = QtWidgets.QLabel("輝度 β: 0")
-        self._gamma_label = QtWidgets.QLabel("ガンマ γ: 1.00")
+        self._alpha_label = QtWidgets.QLabel("Contrast α: 1.00")
+        self._beta_label = QtWidgets.QLabel("Brightness β: 0")
+        self._gamma_label = QtWidgets.QLabel("Gamma γ: 1.00")
 
-        reset_btn = QtWidgets.QPushButton("リセット")
+        reset_btn = QtWidgets.QPushButton("Reset")
         reset_btn.clicked.connect(self.reset)
 
         grid = QtWidgets.QGridLayout(self)
@@ -171,31 +203,27 @@ class AdjustPanel(QtWidgets.QWidget):
         alpha = self._alpha_slider.value() / 100.0
         beta = self._beta_slider.value()
         gamma = self._gamma_slider.value() / 100.0
-        self._alpha_label.setText(f"コントラスト α: {alpha:.2f}")
-        self._beta_label.setText(f"輝度 β: {beta}")
-        self._gamma_label.setText(f"ガンマ γ: {gamma:.2f}")
+        self._alpha_label.setText(f"Contrast α: {alpha:.2f}")
+        self._beta_label.setText(f"Brightness β: {beta}")
+        self._gamma_label.setText(f"Gamma γ: {gamma:.2f}")
         self.adjustments_changed.emit(ImageAdjustments(alpha, beta, gamma))
 
     def reset(self) -> None:
         self._alpha_slider.setValue(100); self._beta_slider.setValue(0); self._gamma_slider.setValue(100)
 
+    def set_adjustments(self, adj: ImageAdjustments) -> None:
+        """Set the adjustment values."""
+        self._alpha_slider.setValue(int(adj.contrast_alpha * 100))
+        self._beta_slider.setValue(int(adj.brightness_beta))
+        self._gamma_slider.setValue(int(adj.gamma * 100))
 
-class AdjustDialog(QtWidgets.QDialog):
-    adjustments_changed = QtCore.pyqtSignal(ImageAdjustments)
+    def get_adjustments(self) -> ImageAdjustments:
+        """Get the current adjustment values."""
+        alpha = self._alpha_slider.value() / 100.0
+        beta = self._beta_slider.value()
+        gamma = self._gamma_slider.value() / 100.0
+        return ImageAdjustments(alpha, beta, gamma)
 
-    def __init__(self, parent: QtWidgets.QWidget | None, initial: ImageAdjustments) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("調整")
-        self._panel = AdjustPanel()
-        self._panel._alpha_slider.setValue(int(round(initial.contrast_alpha * 100)))
-        self._panel._beta_slider.setValue(int(initial.brightness_beta))
-        self._panel._gamma_slider.setValue(int(round(initial.gamma * 100)))
-        self._panel._emit()
-        self._panel.adjustments_changed.connect(self.adjustments_changed)
 
-        btns = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(self.accept); btns.rejected.connect(self.reject)
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.addWidget(self._panel); layout.addWidget(btns)
 
 

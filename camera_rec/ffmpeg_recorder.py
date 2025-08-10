@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import platform
 import shutil
 import subprocess
@@ -14,13 +15,26 @@ from PyQt6 import QtCore
 
 
 def resolve_ffmpeg_path_default() -> str:
+    # 1) User setting stored via QSettings (if any)
+    try:
+        settings = QtCore.QSettings("CameraRec", "CameraRec")
+        ffmpeg_path = settings.value("ffmpeg_path", None)
+        if ffmpeg_path:
+            p = Path(str(ffmpeg_path))
+            if p.exists() and p.is_file() and os.access(str(p), os.X_OK):  # type: ignore[name-defined]
+                return str(p)
+    except Exception:
+        pass
+    # 2) PATH
     path = shutil.which("ffmpeg")
     if path:
         return path
+    # 3) Common Windows bundle paths
     if platform.system() == "Windows":
         for c in [Path.cwd() / "ffmpeg" / "bin" / "ffmpeg.exe", Path.cwd() / "ffmpeg.exe"]:
             if c.exists() and c.is_file():
                 return str(c)
+    # 4) Fallback
     return "ffmpeg"
 
 
@@ -117,5 +131,3 @@ class RecordingWorker(QtCore.QThread):
 
     def stop(self) -> None:
         self._running = False
-
-

@@ -1,0 +1,14 @@
+README.md
+pyproject.toml
+camera_rec/__init__.py
+camera_rec/__main__.py
+camera_rec/app.py
+camera_rec/camera.py
+camera_rec/ffmpeg_recorder.py
+camera_rec/ui.py
+camera_rec.egg-info/PKG-INFO
+camera_rec.egg-info/SOURCES.txt
+camera_rec.egg-info/dependency_links.txt
+camera_rec.egg-info/entry_points.txt
+camera_rec.egg-info/requires.txt
+camera_rec.egg-info/top_level.txt
