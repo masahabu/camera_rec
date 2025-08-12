@@ -1,47 +1,107 @@
 from __future__ import annotations
 
 import platform
-from typing import Optional, List, Tuple
+from typing import Optional, List, Tuple, Union
 
 import cv2
 import numpy as np
 from PyQt6 import QtCore
+import subprocess
+from camera_rec.ffmpeg_recorder import resolve_ffmpeg_path_default
 
 
-def select_cv_backend() -> int:
+def select_cv_backends() -> List[int]:
+    """Return preferred backend candidates by platform, in order.
+
+    On Windows, prefer DirectShow first to avoid MSMF index-capture warnings
+    on some systems, then try MSMF and finally CAP_ANY.
+    """
     if platform.system() == "Windows":
-        return getattr(cv2, "CAP_MSMF", cv2.CAP_ANY)
+        dshow = getattr(cv2, "CAP_DSHOW", cv2.CAP_ANY)
+        msmf = getattr(cv2, "CAP_MSMF", cv2.CAP_ANY)
+        return [dshow, msmf, cv2.CAP_ANY]
     if platform.system() == "Darwin":
-        return getattr(cv2, "CAP_AVFOUNDATION", cv2.CAP_ANY)
-    return cv2.CAP_ANY
+        avf = getattr(cv2, "CAP_AVFOUNDATION", cv2.CAP_ANY)
+        return [avf, cv2.CAP_ANY]
+    return [cv2.CAP_ANY]
 
 
-def enumerate_devices(max_devices: int = 6, consecutive_fail_limit: int = 2) -> List[int]:
-    found: List[int] = []
+def list_dshow_device_names() -> List[str]:
+    names: List[str] = []
+    if platform.system() != "Windows":
+        return names
+    try:
+        ff = resolve_ffmpeg_path_default()
+        out = subprocess.check_output(
+            [ff, "-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"],
+            stderr=subprocess.STDOUT,
+        )
+        text = out.decode("utf-8", "ignore")
+        taking = False
+        for line in text.splitlines():
+            if "DirectShow video devices" in line:
+                taking = True
+                continue
+            if taking:
+                s = line.strip()
+                if not s:
+                    continue
+                # expect lines like: "\"Integrated Camera\""
+                if s.startswith("\"") and s.endswith("\""):
+                    names.append(s.strip("\""))
+    except Exception:
+        pass
+    return names
+
+
+def enumerate_devices(max_devices: int = 6, consecutive_fail_limit: int = 2) -> List[Union[int, str]]:
+    found: List[Union[int, str]] = []
+    # Prefer named DSHOW devices when available
+    if platform.system() == "Windows":
+        for name in list_dshow_device_names():
+            found.append(f"video={name}")
+        if found:
+            return found
     consecutive_fail = 0
     for i in range(max_devices):
-        try:
-            cap = cv2.VideoCapture(i, select_cv_backend())
-            if cap.isOpened():
-                found.append(i)
-                consecutive_fail = 0
-            else:
-                consecutive_fail += 1
-        finally:
+        opened = False
+        for backend in select_cv_backends():
             try:
-                cap.release()
-            except Exception:
-                pass
+                cap = cv2.VideoCapture(i, backend)
+                if cap.isOpened():
+                    found.append(i)
+                    opened = True
+                    break
+            finally:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+        if opened:
+            consecutive_fail = 0
+        else:
+            consecutive_fail += 1
         if consecutive_fail >= consecutive_fail_limit and found:
             break
     return found if found else [0]
 
 
-def test_camera_mode(device_index: int, width: int, height: int, fps: int) -> bool:
+def test_camera_mode(device_index: Union[int, str], width: int, height: int, fps: int) -> bool:
     try:
-        cap = cv2.VideoCapture(device_index, select_cv_backend())
-        if not cap.isOpened():
-            cap.release()
+        cap = None
+        if isinstance(device_index, str) and platform.system() == "Windows" and device_index.startswith("video="):
+            cap = cv2.VideoCapture(device_index, getattr(cv2, "CAP_DSHOW", cv2.CAP_ANY))
+        else:
+            for backend in select_cv_backends():
+                cap = cv2.VideoCapture(int(device_index), backend)
+                if cap.isOpened():
+                    break
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+                cap = None
+        if cap is None or not cap.isOpened():
             return False
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(width))
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(height))
@@ -62,9 +122,10 @@ class CameraWorker(QtCore.QThread):
     frame_ready = QtCore.pyqtSignal(np.ndarray)
     error_occurred = QtCore.pyqtSignal(str)
 
-    def __init__(self, device_index: int = 0, width: int = 1920, height: int = 1080, fps: int = 30):
-        super().__init__()
+    def __init__(self, device_index: int = 0, width: int = 1920, height: int = 1080, fps: int = 30, parent: Optional[QtCore.QObject] = None, device_identifier: Optional[str] = None):
+        super().__init__(parent)
         self._device_index = device_index
+        self._device_identifier = device_identifier
         self._width = width
         self._height = height
         self._fps = fps
@@ -75,38 +136,78 @@ class CameraWorker(QtCore.QThread):
         self._running = True
         candidates = self._build_fallback_modes(self._width, self._height, self._fps)
         opened = False
-        backend = select_cv_backend()
-        for w, h, f in candidates:
-            cap = cv2.VideoCapture(self._device_index, backend)
-            if not cap.isOpened():
-                try:
-                    cap.release()
-                except Exception:
-                    pass
-                continue
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(w))
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(h))
-            cap.set(cv2.CAP_PROP_FPS, float(f))
-            got = False
-            frame = None
-            for _ in range(10):
-                ok, frame = cap.read()
-                if ok and frame is not None:
-                    got = True
-                    break
-                QtCore.QThread.msleep(10)
-            if got and frame is not None:
-                eff_h, eff_w = int(frame.shape[0]), int(frame.shape[1])
-                eff_fps = int(cap.get(cv2.CAP_PROP_FPS) or 0) or int(f)
-                self._cap = cap
-                self._width, self._height, self._fps = eff_w, eff_h, eff_fps
-                opened = True
-                self.frame_ready.emit(frame)
+        # Try named DSHOW device first when specified
+        if platform.system() == "Windows" and isinstance(getattr(self, "_device_identifier", None), str):
+            spec = str(self._device_identifier)
+            if spec.startswith("video="):
+                for w, h, f in candidates:
+                    cap = cv2.VideoCapture(spec, getattr(cv2, "CAP_DSHOW", cv2.CAP_ANY))
+                    if not cap.isOpened():
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
+                        continue
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(w))
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(h))
+                    cap.set(cv2.CAP_PROP_FPS, float(f))
+                    got = False
+                    frame = None
+                    for _ in range(10):
+                        ok, frame = cap.read()
+                        if ok and frame is not None:
+                            got = True
+                            break
+                        QtCore.QThread.msleep(10)
+                    if got and frame is not None:
+                        eff_h, eff_w = int(frame.shape[0]), int(frame.shape[1])
+                        eff_fps = int(cap.get(cv2.CAP_PROP_FPS) or 0) or int(f)
+                        self._cap = cap
+                        self._width, self._height, self._fps = eff_w, eff_h, eff_fps
+                        opened = True
+                        self.frame_ready.emit(frame)
+                        
+                        
+                        break
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+        if not opened:
+            for backend in select_cv_backends():
+                for w, h, f in candidates:
+                    cap = cv2.VideoCapture(self._device_index, backend)
+                    if not cap.isOpened():
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
+                        continue
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(w))
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(h))
+                    cap.set(cv2.CAP_PROP_FPS, float(f))
+                    got = False
+                    frame = None
+                    for _ in range(10):
+                        ok, frame = cap.read()
+                        if ok and frame is not None:
+                            got = True
+                            break
+                        QtCore.QThread.msleep(10)
+                    if got and frame is not None:
+                        eff_h, eff_w = int(frame.shape[0]), int(frame.shape[1])
+                        eff_fps = int(cap.get(cv2.CAP_PROP_FPS) or 0) or int(f)
+                        self._cap = cap
+                        self._width, self._height, self._fps = eff_w, eff_h, eff_fps
+                        opened = True
+                        self.frame_ready.emit(frame)
+                        break
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+            if opened:
                 break
-            try:
-                cap.release()
-            except Exception:
-                pass
 
         if not opened:
             self.error_occurred.emit("Camera open/initialize failed")

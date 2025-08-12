@@ -55,6 +55,20 @@ class AppSettings:
     def last_device_index(self, index: int) -> None:
         """Set the last used camera device index."""
         self._settings.setValue("device_index", index)
+
+    @property
+    def last_device_spec(self) -> Optional[str]:
+        """Get the last used camera device spec string (e.g., 'video=Name')."""
+        val = self._settings.value("device_spec", None)
+        return str(val) if val else None
+
+    @last_device_spec.setter
+    def last_device_spec(self, spec: Optional[str]) -> None:
+        """Set the last used camera device spec string."""
+        if spec is None:
+            self._settings.remove("device_spec")
+        else:
+            self._settings.setValue("device_spec", spec)
     
     @property
     def last_resolution(self) -> tuple[int, int]:

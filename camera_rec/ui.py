@@ -37,7 +37,11 @@ class PreviewWidget(QtWidgets.QWidget):
         self._latest_rgb: Optional[np.ndarray] = None
         self.setMinimumSize(320, 180)
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
+        # 明示的に黒背景にする
         self.setAutoFillBackground(True)
+        pal = self.palette()
+        pal.setColor(QtGui.QPalette.ColorRole.Base, QtGui.QColor(0, 0, 0))
+        self.setPalette(pal)
 
     def set_frame_bgr(self, frame_bgr: np.ndarray) -> None:
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
@@ -144,6 +148,9 @@ class HoverToolbar(QtWidgets.QWidget):
         self._anim.setStartValue(start)
         self._anim.setDirection(QtCore.QAbstractAnimation.Direction.Forward)
         self.show()
+        # hideコールバックを必ず解除
+        try: self._anim.finished.disconnect()
+        except Exception: pass
         self._anim.start()
 
     def hide_with_fade(self) -> None:
@@ -158,7 +165,8 @@ class HoverToolbar(QtWidgets.QWidget):
         self._anim.setStartValue(start)
         self._anim.setDirection(QtCore.QAbstractAnimation.Direction.Backward)
         self.show()
-        try: self._anim.finished.disconnect(self.hide)
+        # 既存のfinishedコールバックを全解除
+        try: self._anim.finished.disconnect()
         except Exception: pass
         self._anim.finished.connect(self.hide)
         self._anim.start()
